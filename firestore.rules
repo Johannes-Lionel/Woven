@@ -1,0 +1,376 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Global Helper Primitives
+    // ------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isConversationMember(conversationId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid));
+    }
+
+    function isConversationOwner(conversationId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+        get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidInviteJoin(conversationId) {
+      let memberAfter = getAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid)).data;
+      let inviteCode = memberAfter.inviteCodeUsed;
+      let invite = get(/databases/$(database)/documents/invites/$(inviteCode)).data;
+      return inviteCode is string &&
+        inviteCode.size() >= 8 &&
+        inviteCode.size() <= 32 &&
+        exists(/databases/$(database)/documents/invites/$(inviteCode)) &&
+        invite.active == true &&
+        invite.conversationId == conversationId;
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints (called on BOTH create and update)
+    // ------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'theme', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'theme', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid &&
+        isValidBoundedString(data.displayName, 1, 80) &&
+        isValidBoundedString(data.photoURL, 0, 500) &&
+        data.theme in ['light', 'dark', 'system'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, conversationId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'platform', 'selfSenderName',
+          'participants', 'memberIds', 'lastMessageText', 'lastMessageSender',
+          'lastMessageAt', 'messageCount', 'isArchived', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'platform', 'selfSenderName',
+          'participants', 'memberIds', 'lastMessageText', 'lastMessageSender',
+          'lastMessageAt', 'messageCount', 'isArchived', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == conversationId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        isValidBoundedString(data.title, 1, 120) &&
+        data.platform in ['whatsapp', 'telegram', 'direct'] &&
+        isValidBoundedString(data.selfSenderName, 1, 80) &&
+        data.participants is list &&
+        data.participants.size() >= 1 &&
+        data.participants.size() <= 20 &&
+        data.participants[0] is string &&
+        data.memberIds is list &&
+        data.memberIds.size() >= 1 &&
+        data.memberIds.size() <= 10 &&
+        data.memberIds[0] is string &&
+        isValidBoundedString(data.lastMessageText, 0, 240) &&
+        isValidBoundedString(data.lastMessageSender, 0, 80) &&
+        data.lastMessageAt is timestamp &&
+        data.messageCount is int &&
+        data.messageCount >= 0 &&
+        data.messageCount <= 1000000 &&
+        data.isArchived is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConversationMember(data, memberId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'inviteCodeUsed', 'joinedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'inviteCodeUsed', 'joinedAt']) &&
+        data.uid is string && data.uid == memberId && isValidId(data.uid) &&
+        isValidBoundedString(data.displayName, 1, 80) &&
+        data.role in ['owner', 'member'] &&
+        isValidBoundedString(data.inviteCodeUsed, 0, 32) &&
+        data.joinedAt is timestamp;
+    }
+
+    function isValidMessage(data, conversationId, messageId) {
+      return data.keys().hasAll([
+          'id', 'conversationId', 'authorUid', 'senderName', 'text',
+          'messageType', 'mediaLabel', 'replyToSender', 'replyToText',
+          'sentAt', 'seq', 'source', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'conversationId', 'authorUid', 'senderName', 'text',
+          'messageType', 'mediaLabel', 'replyToSender', 'replyToText',
+          'sentAt', 'seq', 'source', 'createdAt'
+        ]) &&
+        data.id is string && data.id == messageId && isValidId(data.id) &&
+        data.conversationId is string && data.conversationId == conversationId && isValidId(data.conversationId) &&
+        data.authorUid is string && data.authorUid == request.auth.uid && isValidId(data.authorUid) &&
+        isValidBoundedString(data.senderName, 1, 80) &&
+        isValidBoundedString(data.text, 1, 4000) &&
+        data.messageType in ['text', 'media', 'system'] &&
+        isValidBoundedString(data.mediaLabel, 0, 120) &&
+        isValidBoundedString(data.replyToSender, 0, 80) &&
+        isValidBoundedString(data.replyToText, 0, 200) &&
+        data.sentAt is timestamp &&
+        data.seq is int &&
+        data.seq >= 0 &&
+        data.seq <= 10000000 &&
+        data.source in ['whatsapp', 'telegram', 'live'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidInvite(data, inviteCode) {
+      return data.keys().hasAll(['code', 'conversationId', 'ownerId', 'title', 'platform', 'active', 'createdAt']) &&
+        data.keys().hasOnly(['code', 'conversationId', 'ownerId', 'title', 'platform', 'active', 'createdAt']) &&
+        data.code is string && data.code == inviteCode &&
+        inviteCode.size() >= 8 && inviteCode.size() <= 32 &&
+        inviteCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.conversationId is string && isValidId(data.conversationId) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        isValidBoundedString(data.title, 1, 120) &&
+        data.platform in ['whatsapp', 'telegram', 'direct'] &&
+        data.active is bool &&
+        data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // /users/{userId} — strictly private profile, no list allowed
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'theme', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // /conversations/{conversationId}
+    // ------------------------------------------------------------------
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() &&
+        isValidId(conversationId) &&
+        (existing().ownerId == request.auth.uid || request.auth.uid in existing().memberIds);
+
+      allow list: if isSignedIn() &&
+        request.auth.uid in resource.data.memberIds;
+
+      allow create: if isVerified() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming(), conversationId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().memberIds.size() == 1 &&
+        incoming().memberIds[0] == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid));
+
+      allow update: if isVerified() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming(), conversationId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().platform == existing().platform &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Owner updates conversation metadata or appends imported history
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'selfSenderName', 'participants', 'isArchived',
+              'lastMessageText', 'lastMessageSender', 'lastMessageAt',
+              'messageCount', 'updatedAt'
+            ])
+          ) ||
+          // Action 2: Current member updates latest message summary when sending
+          (
+            request.auth.uid in existing().memberIds &&
+            isConversationMember(conversationId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessageText', 'lastMessageSender', 'lastMessageAt',
+              'messageCount', 'updatedAt'
+            ])
+          ) ||
+          // Action 3: Invited user joins atomically (adds strictly themselves)
+          (
+            !(request.auth.uid in existing().memberIds) &&
+            request.auth.uid in incoming().memberIds &&
+            incoming().memberIds.size() == existing().memberIds.size() + 1 &&
+            incoming().memberIds.hasAll(existing().memberIds) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt']) &&
+            existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid)) &&
+            isValidInviteJoin(conversationId)
+          ) ||
+          // Action 4: Owner removes a non-owner member
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().memberIds.size() == existing().memberIds.size() - 1 &&
+            existing().ownerId in incoming().memberIds &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() &&
+        isValidId(conversationId) &&
+        existing().ownerId == request.auth.uid;
+
+      // ----------------------------------------------------------------
+      // /conversations/{conversationId}/members/{memberId}
+      // ----------------------------------------------------------------
+      match /members/{memberId} {
+        allow get: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(memberId) &&
+          (memberId == request.auth.uid || isConversationMember(conversationId));
+
+        allow list: if isSignedIn() && isConversationMember(conversationId);
+
+        allow create: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(memberId) &&
+          isValidConversationMember(incoming(), memberId) &&
+          memberId == request.auth.uid &&
+          incoming().joinedAt == request.time &&
+          (
+            // Owner record created atomically with the conversation
+            (
+              incoming().role == 'owner' &&
+              incoming().inviteCodeUsed == '' &&
+              existsAfter(/databases/$(database)/documents/conversations/$(conversationId)) &&
+              getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid
+            ) ||
+            // Invited member joining via an active invite code
+            (
+              incoming().role == 'member' &&
+              incoming().inviteCodeUsed.size() >= 8 &&
+              incoming().inviteCodeUsed.size() <= 32 &&
+              exists(/databases/$(database)/documents/invites/$(incoming().inviteCodeUsed)) &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteCodeUsed)).data.active == true &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteCodeUsed)).data.conversationId == conversationId &&
+              existsAfter(/databases/$(database)/documents/conversations/$(conversationId)) &&
+              request.auth.uid in getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.memberIds
+            )
+          );
+
+        allow update: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(memberId) &&
+          isValidConversationMember(incoming(), memberId) &&
+          memberId == request.auth.uid &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().inviteCodeUsed == existing().inviteCodeUsed &&
+          incoming().joinedAt == existing().joinedAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
+
+        allow delete: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(memberId) &&
+          existing().role != 'owner' &&
+          (memberId == request.auth.uid || isConversationOwner(conversationId));
+      }
+
+      // ----------------------------------------------------------------
+      // /conversations/{conversationId}/messages/{messageId}
+      // ----------------------------------------------------------------
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isConversationMember(conversationId);
+
+        allow list: if isSignedIn() && isConversationMember(conversationId);
+
+        allow create: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming(), conversationId, messageId) &&
+          incoming().createdAt == request.time &&
+          isConversationMember(conversationId) &&
+          (
+            (incoming().source == 'live' && incoming().sentAt == request.time) ||
+            (incoming().source in ['whatsapp', 'telegram'] && isConversationOwner(conversationId))
+          );
+
+        allow update: if false;
+
+        allow delete: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isConversationMember(conversationId) &&
+          (existing().authorUid == request.auth.uid || isConversationOwner(conversationId));
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // /invites/{inviteCode} — non-enumerable share codes
+    // ------------------------------------------------------------------
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidId(inviteCode) &&
+        isValidInvite(incoming(), inviteCode) &&
+        incoming().createdAt == request.time &&
+        isConversationOwner(incoming().conversationId);
+
+      allow update: if isVerified() &&
+        isValidId(inviteCode) &&
+        isValidInvite(incoming(), inviteCode) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().code == existing().code &&
+        incoming().conversationId == existing().conversationId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().platform == existing().platform &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['active', 'title']);
+
+      allow delete: if isVerified() &&
+        isValidId(inviteCode) &&
+        existing().ownerId == request.auth.uid;
+    }
+  }
+}
